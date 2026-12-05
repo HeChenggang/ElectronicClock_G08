@@ -28,6 +28,7 @@
 /* USER CODE BEGIN Includes */
 #include "lcd.h"
 #include "clock_ui.h"
+#include "dht11.h"
 
 /* USER CODE END Includes */
 
@@ -99,6 +100,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
   LCD_Init();
   ClockUI_Init();
+  DHT11_Init();
 
   /* USER CODE END 2 */
 
@@ -110,6 +112,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     ClockUI_Poll();
+    DHT11_Poll();
   }
   /* USER CODE END 3 */
 }

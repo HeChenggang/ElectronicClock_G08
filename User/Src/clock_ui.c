@@ -335,7 +335,9 @@ void ClockUI_Key(ClockKey key)
 
 void ClockUI_Environment(bool valid,int8_t celsius,uint8_t rh)
 {
-    env_valid=valid && rh<=100; temperature=celsius; humidity=rh;
+    valid=valid && rh<=100;
+    if (env_valid==valid && (!valid || (temperature==celsius && humidity==rh))) return;
+    env_valid=valid; temperature=celsius; humidity=rh;
     if (page==HOME) climate();
 }
 
