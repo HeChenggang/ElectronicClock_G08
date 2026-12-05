@@ -276,12 +276,63 @@ static unsigned step(unsigned value,unsigned min,unsigned max,bool up)
     return value<=min?max:value-1;
 }
 
+static bool screen_off;
+static unsigned input_digits, input_value;
+
+bool ClockUI_CanAdjust(void)
+{
+    return page!=HOME && !screen_off && sound!=RING;
+}
+
+static void enter_digit(unsigned digit)
+{
+    bool clock=page==SET_TIME;
+    if (!clock && (field==0 || field==3)) return;
+    unsigned *value, min=0, max, digits=2;
+    if (clock && field==2) { value=&draft.year; min=2000; max=2099; digits=4; }
+    else if (clock && field==3) { value=&draft.month; min=1; max=12; }
+    else if (clock && field==4) { value=&draft.day; min=1; max=month_days(draft.year,draft.month); }
+    else if (field==(clock?0u:1u)) { value=clock?&draft.hour:&edit_alarm.hour; max=23; }
+    else { value=clock?&draft.minute:&edit_alarm.minute; max=59; }
+    input_value=(input_digits?input_value*10:0)+digit;
+    if (++input_digits<digits) {
+        number(250,42,input_value,input_digits,TEAL,PAPER);
+        return;
+    }
+    input_digits=0;
+    if (input_value>=min && input_value<=max) {
+        *value=input_value;
+        if (clock && draft.day>month_days(draft.year,draft.month))
+            draft.day=month_days(draft.year,draft.month);
+        render();
+    } else {
+        render();
+        number(200,42,min,digits,MUTED,PAPER);
+        text(200+10*digits,42,u"-",MUTED,PAPER);
+        number(210+10*digits,42,max,digits,MUTED,PAPER);
+    }
+}
+
 void ClockUI_Key(ClockKey key)
 {
     last_input=HAL_GetTick();
     if (sound==RING) {
+        input_digits=0;
         start_sound(QUIET);
         footer();
+        return;
+    }
+    if (key<CLOCK_0) input_digits=0;
+    if (key==CLOCK_POWER) {
+        page=HOME;
+        screen_off=!screen_off;
+        if (!screen_off) render();
+        LCD_SetDisplay(!screen_off);
+        return;
+    }
+    if (screen_off && key!=CLOCK_MUTE) return;
+    if (key>=CLOCK_0 && key<=CLOCK_9) {
+        if (page!=HOME) enter_digit(key-CLOCK_0);
         return;
     }
     if (key==CLOCK_MUTE || (page==HOME && key==CLOCK_MINUS)) {

@@ -29,6 +29,7 @@
 #include "lcd.h"
 #include "clock_ui.h"
 #include "dht11.h"
+#include "infrared.h"
 
 /* USER CODE END Includes */
 
@@ -112,6 +113,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     ClockUI_Poll();
+    Infrared_Poll();
     DHT11_Poll();
   }
   /* USER CODE END 3 */

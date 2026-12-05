@@ -47,6 +47,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/Src/lcd.c
     User/Src/clock_ui.c
     User/Src/dht11.c
+    User/Src/infrared.c
 )
 
 # Add include paths
