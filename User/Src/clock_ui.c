@@ -1,0 +1,313 @@
+#include "clock_ui.h"
+#include "lcd.h"
+#include "main.h"
+#include "clock_glyphs.inc"
+
+/* RGB565 palette: warm paper, ink, teal and subdued blue-gray. */
+enum { PAPER=0xffbb, INK=0x10e4, TEAL=0x03cb, MUTED=0x4269, LINE=0xce77, WHITE=0xffff };
+typedef struct { unsigned year, month, day, hour, minute, second, weekday; } DateTime;
+typedef struct { unsigned hour, minute; bool enabled, chime; } Alarm;
+typedef enum { HOME, SET_TIME, SET_ALARM } Page;
+static Page page;
+static unsigned field;
+static DateTime draft, original;
+static Alarm alarm, edit_alarm;
+static uint32_t last_input, shown_counter;
+static bool calibrated, env_valid;
+static int8_t temperature;
+static uint8_t humidity;
+
+/* RTC counter is seconds since 2000-01-01 (Saturday). */
+static uint32_t counter(void)
+{
+    uint32_t high, low;
+    do {
+        high = RTC->CNTH;
+        low = RTC->CNTL;
+    } while (high != RTC->CNTH);
+    return (high << 16) | low;
+}
+
+static unsigned month_days(unsigned year, unsigned month)
+{
+    static const uint8_t days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    return days[month-1] + (month == 2 && leap);
+}
+
+static DateTime decode(uint32_t seconds)
+{
+    unsigned days = seconds / 86400u;
+    DateTime t = {2000,1,1,seconds/3600u%24,seconds/60u%60,seconds%60,(days+6)%7};
+    while (days >= 365 + (month_days(t.year,2)==29)) {
+        days -= 365 + (month_days(t.year,2)==29);
+        ++t.year;
+    }
+    while (days >= month_days(t.year,t.month))
+        days -= month_days(t.year,t.month++);
+    t.day = days + 1;
+    return t;
+}
+
+static uint32_t encode(DateTime t)
+{
+    uint32_t days = t.day - 1;
+    for (unsigned y=2000; y<t.year; ++y) days += 365 + (month_days(y,2)==29);
+    for (unsigned m=1; m<t.month; ++m) days += month_days(t.year,m);
+    return ((days*24+t.hour)*60+t.minute)*60+t.second;
+}
+
+static bool wait_rtc(void)
+{
+    uint32_t start = HAL_GetTick();
+    while (!(RTC->CRL & RTC_CRL_RTOFF))
+        if (HAL_GetTick()-start >= 100) return false;
+    return true;
+}
+
+static bool save_time(void)
+{
+    DateTime now = decode(counter());
+    bool time_changed = original.hour != draft.hour || original.minute != draft.minute;
+    bool date_changed = original.year != draft.year || original.month != draft.month ||
+                        original.day != draft.day;
+    if (calibrated && !time_changed && !date_changed) return true;
+    if (date_changed || !calibrated) {
+        now.year=draft.year; now.month=draft.month; now.day=draft.day;
+    }
+    if (time_changed || !calibrated) {
+        now.hour=draft.hour; now.minute=draft.minute; now.second=0;
+    }
+    uint32_t value=encode(now);
+    if (!wait_rtc()) return false;
+    SET_BIT(RTC->CRL,RTC_CRL_CNF);
+    RTC->CNTH=value>>16;
+    RTC->CNTL=value&0xffff;
+    CLEAR_BIT(RTC->CRL,RTC_CRL_CNF);
+    if (!wait_rtc()) return false;
+    BKP->DR1=0xc108;
+    calibrated=true;
+    return true;
+}
+
+/* One glyph uses a 16x18 tile; stream it directly without a full framebuffer. */
+static void text(unsigned x, unsigned y, const uint16_t *s, uint16_t fg, uint16_t bg)
+{
+    uint16_t tile[18*16];
+    while (*s) {
+        unsigned lo=0, hi=sizeof(glyphs)/sizeof(glyphs[0]);
+        while (lo<hi) {
+            unsigned mid=(lo+hi)/2;
+            if (glyphs[mid].code < *s) lo=mid+1; else hi=mid;
+        }
+        if (lo<sizeof(glyphs)/sizeof(glyphs[0]) && glyphs[lo].code==*s) {
+            unsigned w=glyphs[lo].width;
+            for (unsigned r=0;r<18;++r)
+                for (unsigned c=0;c<w;++c)
+                    tile[r*w+c]=(glyphs[lo].rows[r] & (0x8000u>>c)) ? fg:bg;
+            LCD_DrawBitmap(x,y,w,18,tile);
+            x+=w;
+        }
+        ++s;
+    }
+}
+
+static void number(unsigned x,unsigned y,unsigned value,unsigned digits,uint16_t fg,uint16_t bg)
+{
+    uint16_t buf[5]={0};
+    for (unsigned i=digits;i>0;--i) { buf[i-1]='0'+value%10; value/=10; }
+    text(x,y,buf,fg,bg);
+}
+
+static void digit(unsigned x,unsigned y,unsigned n)
+{
+    static const uint8_t mask[]={0x3f,6,0x5b,0x4f,0x66,0x6d,0x7d,7,0x7f,0x6f};
+    static const uint8_t bars[][4]={{5,0,34,7},{38,5,7,29},{38,40,7,29},
+        {5,67,34,7},{0,40,7,29},{0,5,7,29},{5,34,34,7}};
+    for (unsigned i=0;i<7;++i)
+        LCD_FillRect(x+bars[i][0],y+bars[i][1],bars[i][2],bars[i][3],
+                     mask[n]&(1u<<i)?INK:PAPER);
+}
+
+static void large_time(unsigned h,unsigned m)
+{
+    digit(16,63,h/10); digit(69,63,h%10);
+    LCD_FillRect(125,82,7,7,TEAL); LCD_FillRect(125,112,7,7,TEAL);
+    digit(145,63,m/10); digit(198,63,m%10);
+}
+
+static void climate(void)
+{
+    LCD_FillRect(0,157,320,42,PAPER);
+    text(16,172,u"温度",MUTED,PAPER); text(169,172,u"湿度",MUTED,PAPER);
+    if (env_valid) {
+        unsigned v=temperature<0 ? -(int)temperature : temperature;
+        if (temperature<0) text(53,172,u"-",INK,PAPER);
+        number(63,172,v,v>=100?3:2,INK,PAPER);
+        number(213,172,humidity,humidity==100?3:2,INK,PAPER);
+    } else {
+        text(63,172,u"--",MUTED,PAPER); text(213,172,u"--",MUTED,PAPER);
+    }
+    text(96,172,u"°C",MUTED,PAPER); text(247,172,u"%",MUTED,PAPER);
+}
+
+static void footer(void)
+{
+    LCD_FillRect(0,205,320,35,INK);
+    if (page==HOME) {
+        text(14,214,u"模式",WHITE,INK);
+        text(64,214,u"按一次校时，再按进入闹钟",WHITE,INK);
+    } else {
+        text(8,214,page==SET_TIME?u"保存继续":u"保存返回",WHITE,INK);
+        text(92,214,u"下一项",WHITE,INK);
+        text(179,214,u"+ 增",WHITE,INK); text(257,214,u"- 减",WHITE,INK);
+    }
+}
+
+static void render_home(bool full)
+{
+    uint32_t value=counter();
+    DateTime t=decode(value), prev=decode(shown_counter);
+    if (full || value/86400!=shown_counter/86400) {
+        uint16_t weekday[]={u'星',u'期',u"日一二三四五六"[t.weekday],0};
+        number(14,12,t.year,4,INK,PAPER); text(54,12,u"/",MUTED,PAPER);
+        number(66,12,t.month,2,INK,PAPER); text(86,12,u"/",MUTED,PAPER);
+        number(98,12,t.day,2,INK,PAPER); text(130,12,weekday,MUTED,PAPER);
+    }
+    if (full) {
+        text(210,12,u"闹钟",TEAL,PAPER);
+        if (alarm.enabled) {
+            number(250,12,alarm.hour,2,TEAL,PAPER); text(270,12,u":",TEAL,PAPER);
+            number(280,12,alarm.minute,2,TEAL,PAPER);
+        } else text(250,12,u"关",MUTED,PAPER);
+        LCD_FillRect(14,40,292,1,LINE);
+        LCD_FillRect(14,155,292,1,LINE);
+        if (!calibrated) text(16,42,u"请校准时间",TEAL,PAPER);
+        climate(); footer();
+    }
+    if (full || t.hour!=prev.hour || t.minute!=prev.minute) large_time(t.hour,t.minute);
+    number(261,115,t.second,2,INK,PAPER); text(285,115,u"秒",MUTED,PAPER);
+    shown_counter=value;
+}
+
+static void render(void)
+{
+    LCD_Clear(PAPER);
+    if (page==HOME) { render_home(true); return; }
+    bool clock=page==SET_TIME;
+    text(16,11,clock?u"校准时间":u"每日闹钟",TEAL,PAPER);
+    text(150,11,u"10 秒无操作取消",MUTED,PAPER);
+    LCD_FillRect(14,40,292,1,LINE);
+    large_time(clock?draft.hour:edit_alarm.hour,clock?draft.minute:edit_alarm.minute);
+    if ((clock && field<2) || (!clock && (field==1 || field==2))) {
+        bool hour=field==(clock?0u:1u);
+        LCD_FillRect(hour?16:145,143,98,4,TEAL);
+        text(260,110,hour?u"小时":u"分钟",TEAL,PAPER);
+    }
+    if (clock) {
+        unsigned xs[]={16,125,215}, values[]={draft.year,draft.month,draft.day};
+        const uint16_t *labels[]={u"年",u"月",u"日"};
+        for (unsigned i=0;i<3;++i) {
+            bool selected=field==i+2;
+            uint16_t bg=selected?TEAL:PAPER, fg=selected?WHITE:INK;
+            unsigned digits=i==0?4:2;
+            LCD_FillRect(xs[i],165,i==0?84:68,30,bg);
+            number(xs[i]+6,171,values[i],digits,fg,bg);
+            text(xs[i]+9+digits*10,171,labels[i],fg,bg);
+        }
+    } else {
+        for (unsigned i=0;i<2;++i) {
+            unsigned x=i?164:16;
+            bool selected=field==(i?3u:0u);
+            uint16_t bg=selected?TEAL:PAPER, fg=selected?WHITE:INK;
+            LCD_FillRect(x,165,140,30,bg);
+            text(x+6,171,i?u"整点提示":u"闹钟",fg,bg);
+            text(x+90,171,(i?edit_alarm.chime:edit_alarm.enabled)?u"开":u"关",fg,bg);
+        }
+    }
+    footer();
+}
+
+static unsigned step(unsigned value,unsigned min,unsigned max,bool up)
+{
+    if (up) return value>=max?min:value+1;
+    return value<=min?max:value-1;
+}
+
+void ClockUI_Key(ClockKey key)
+{
+    last_input=HAL_GetTick();
+    if (key==CLOCK_MODE) {
+        if (page==HOME) {
+            page=SET_TIME; original=draft=decode(counter());
+        } else if (page==SET_TIME) {
+            if (!save_time()) { text(180,42,u"保存失败",TEAL,PAPER); return; }
+            page=SET_ALARM; edit_alarm=alarm;
+        } else {
+            alarm=edit_alarm;
+            BKP->DR2=0x8000 | (alarm.chime<<12) | (alarm.enabled<<11) |
+                     (alarm.hour<<6) | alarm.minute;
+            page=HOME;
+        }
+        field=0;
+    } else if (page==HOME) return;
+    else if (key==CLOCK_NEXT) field=(field+1)%(page==SET_TIME?5:4);
+    else {
+        bool up=key==CLOCK_PLUS;
+        if (page==SET_TIME) {
+            switch (field) {
+            case 0: draft.hour=step(draft.hour,0,23,up); break;
+            case 1: draft.minute=step(draft.minute,0,59,up); break;
+            case 2: draft.year=step(draft.year,2000,2099,up); break;
+            case 3: draft.month=step(draft.month,1,12,up); break;
+            case 4: draft.day=step(draft.day,1,month_days(draft.year,draft.month),up); break;
+            }
+            unsigned limit=month_days(draft.year,draft.month);
+            if (draft.day>limit) draft.day=limit;
+        } else {
+            switch (field) {
+            case 0: edit_alarm.enabled=up; break;
+            case 1: edit_alarm.hour=step(edit_alarm.hour,0,23,up); break;
+            case 2: edit_alarm.minute=step(edit_alarm.minute,0,59,up); break;
+            case 3: edit_alarm.chime=up; break;
+            }
+        }
+    }
+    render();
+}
+
+void ClockUI_Environment(bool valid,int8_t celsius,uint8_t rh)
+{
+    env_valid=valid && rh<=100; temperature=celsius; humidity=rh;
+    if (page==HOME) climate();
+}
+
+void ClockUI_Init(void)
+{
+    calibrated=BKP->DR1==0xc108;
+    uint16_t saved=BKP->DR2;
+    alarm=(Alarm){7,0,false,false};
+    if ((saved&0x8000) && ((saved>>6)&31)<24 && (saved&63)<60)
+        alarm=(Alarm){(saved>>6)&31,saved&63,(saved>>11)&1,(saved>>12)&1};
+    render();
+}
+
+void ClockUI_Poll(void)
+{
+    static const uint16_t pins[]={KEY1_MODE_Pin,KEY2_NEXT_Pin,KEY3_PLUS_Pin,KEY4_MINUS_Pin};
+    static struct { bool raw,held; uint32_t changed,repeat; } keys[4];
+    uint32_t now=HAL_GetTick();
+    for (unsigned i=0;i<4;++i) {
+        bool down=HAL_GPIO_ReadPin(GPIOC,pins[i])==GPIO_PIN_RESET;
+        if (down!=keys[i].raw) { keys[i].raw=down; keys[i].changed=now; }
+        if (now-keys[i].changed>=20 && keys[i].held!=down) {
+            keys[i].held=down;
+            if (down) { ClockUI_Key((ClockKey)i); keys[i].repeat=now+500; }
+        } else if (down && keys[i].held && i>=2 && (int32_t)(now-keys[i].repeat)>=0) {
+            ClockUI_Key((ClockKey)i); keys[i].repeat=now+120;
+        }
+    }
+    if (page!=HOME && now-last_input>=10000u && (int32_t)(now-last_input)>=0) {
+        page=HOME; render();
+    } else if (page==HOME && shown_counter!=counter()) render_home(false);
+}
