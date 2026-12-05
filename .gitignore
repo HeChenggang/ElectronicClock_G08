@@ -1,0 +1,53 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+compile_commands.json
+
+# Compiled binaries & intermediate files
+*.o
+*.d
+*.obj
+*.elf
+*.bin
+*.hex
+*.s19
+*.srec
+*.map
+*.lst
+*.lss
+*.sym
+*.su
+*.cyclo
+*.a
+*.lib
+
+# IDE & Editor files
+.vscode/
+.idea/
+.cache/
+.clangd/
+.settings/
+*.code-workspace
+*.launch
+*.swp
+*.swo
+*~
+
+# Debug / Flash tool files
+JLinkLog.txt
+*.jdebug
+*.jflash
+openocd.log
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
