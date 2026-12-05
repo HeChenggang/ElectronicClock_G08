@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-typedef enum { CLOCK_MODE, CLOCK_NEXT, CLOCK_PLUS, CLOCK_MINUS } ClockKey;
+typedef enum { CLOCK_MODE, CLOCK_NEXT, CLOCK_PLUS, CLOCK_MINUS, CLOCK_MUTE } ClockKey;
 
 void ClockUI_Init(void);
 void ClockUI_Poll(void);

@@ -16,6 +16,45 @@ static uint32_t last_input, shown_counter;
 static bool calibrated, env_valid;
 static int8_t temperature;
 static uint8_t humidity;
+typedef enum { QUIET, CLICK, CHIME, RING } Sound;
+static Sound sound;
+static uint32_t sound_start, checked_minute, last_alarm_minute=UINT32_MAX;
+static bool key_muted;
+static bool beep_on;
+
+static void drive_buzzer(bool enabled)
+{
+    if (enabled==beep_on) return;
+    HAL_GPIO_WritePin(BEEP_GPIO_Port,BEEP_Pin,enabled?GPIO_PIN_SET:GPIO_PIN_RESET);
+    beep_on=enabled;
+}
+
+static void start_sound(Sound next)
+{
+    sound=next;
+    sound_start=HAL_GetTick();
+    drive_buzzer(next!=QUIET);
+}
+
+static void update_sound(void)
+{
+    if (sound==QUIET) return;
+    uint32_t elapsed=HAL_GetTick()-sound_start;
+    bool on=true;
+    switch (sound) {
+    case CLICK: if (elapsed>=30) sound=QUIET; break;
+    case CHIME:
+        if (elapsed>=320) sound=QUIET;
+        on=elapsed<90 || elapsed>=230;
+        break;
+    case RING:
+        if (elapsed>=60000) sound=QUIET;
+        on=elapsed%800<250;
+        break;
+    default: break;
+    }
+    drive_buzzer(on && sound!=QUIET);
+}
 
 /* RTC counter is seconds since 2000-01-01 (Saturday). */
 static uint32_t counter(void)
@@ -87,6 +126,7 @@ static bool save_time(void)
     if (!wait_rtc()) return false;
     BKP->DR1=0xc108;
     calibrated=true;
+    checked_minute=value/60u;
     return true;
 }
 
@@ -154,9 +194,11 @@ static void climate(void)
 static void footer(void)
 {
     LCD_FillRect(0,205,320,35,INK);
-    if (page==HOME) {
-        text(14,214,u"模式",WHITE,INK);
-        text(64,214,u"按一次校时，再按进入闹钟",WHITE,INK);
+    if (sound==RING) {
+        text(14,214,u"闹钟响铃，按任意键停止",WHITE,INK);
+    } else if (page==HOME) {
+        text(12,214,u"模式：校时",WHITE,INK);
+        text(151,214,key_muted?u"- 按键音：关":u"- 按键音：开",WHITE,INK);
     } else {
         text(8,214,page==SET_TIME?u"保存继续":u"保存返回",WHITE,INK);
         text(92,214,u"下一项",WHITE,INK);
@@ -237,6 +279,21 @@ static unsigned step(unsigned value,unsigned min,unsigned max,bool up)
 void ClockUI_Key(ClockKey key)
 {
     last_input=HAL_GetTick();
+    if (sound==RING) {
+        start_sound(QUIET);
+        footer();
+        return;
+    }
+    if (key==CLOCK_MUTE || (page==HOME && key==CLOCK_MINUS)) {
+        key_muted=!key_muted;
+        BKP->DR3=key_muted;
+        if (sound==CLICK) start_sound(QUIET);
+        if (!key_muted && sound==QUIET) start_sound(CLICK);
+        footer();
+        return;
+    }
+    if (page==HOME && key!=CLOCK_MODE) return;
+    if (!key_muted && sound!=CHIME) start_sound(CLICK);
     if (key==CLOCK_MODE) {
         if (page==HOME) {
             page=SET_TIME; original=draft=decode(counter());
@@ -285,6 +342,8 @@ void ClockUI_Environment(bool valid,int8_t celsius,uint8_t rh)
 void ClockUI_Init(void)
 {
     calibrated=BKP->DR1==0xc108;
+    checked_minute=counter()/60u;
+    key_muted=BKP->DR3==1;
     uint16_t saved=BKP->DR2;
     alarm=(Alarm){7,0,false,false};
     if ((saved&0x8000) && ((saved>>6)&31)<24 && (saved&63)<60)
@@ -295,15 +354,33 @@ void ClockUI_Init(void)
 void ClockUI_Poll(void)
 {
     static const uint16_t pins[]={KEY1_MODE_Pin,KEY2_NEXT_Pin,KEY3_PLUS_Pin,KEY4_MINUS_Pin};
-    static struct { bool raw,held; uint32_t changed,repeat; } keys[4];
+    static struct { bool raw,held,allow_repeat; uint32_t changed,repeat; } keys[4];
     uint32_t now=HAL_GetTick();
+    uint32_t minute=counter()/60u;
+    bool was_ringing=sound==RING;
+    update_sound();
+    if (minute!=checked_minute) {
+        checked_minute=minute;
+        if (calibrated && alarm.enabled && minute%1440==alarm.hour*60+alarm.minute &&
+            minute!=last_alarm_minute) {
+            last_alarm_minute=minute;
+            start_sound(RING);
+        } else if (calibrated && alarm.chime && minute%60==0 && sound!=RING) {
+            start_sound(CHIME);
+        }
+    }
+    if (was_ringing!=(sound==RING)) footer();
     for (unsigned i=0;i<4;++i) {
         bool down=HAL_GPIO_ReadPin(GPIOC,pins[i])==GPIO_PIN_RESET;
         if (down!=keys[i].raw) { keys[i].raw=down; keys[i].changed=now; }
         if (now-keys[i].changed>=20 && keys[i].held!=down) {
             keys[i].held=down;
-            if (down) { ClockUI_Key((ClockKey)i); keys[i].repeat=now+500; }
-        } else if (down && keys[i].held && i>=2 && (int32_t)(now-keys[i].repeat)>=0) {
+            if (down) {
+                keys[i].allow_repeat=i>=2 && page!=HOME && sound!=RING;
+                ClockUI_Key((ClockKey)i); keys[i].repeat=now+500;
+            }
+        } else if (down && keys[i].held && keys[i].allow_repeat && page!=HOME &&
+                   sound!=RING && (int32_t)(now-keys[i].repeat)>=0) {
             ClockUI_Key((ClockKey)i); keys[i].repeat=now+120;
         }
     }
