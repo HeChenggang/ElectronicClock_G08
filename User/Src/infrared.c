@@ -36,22 +36,22 @@ void HAL_GPIO_EXTI_Callback(uint16_t pin)
     uint32_t gap=ms-previous_ms;
     previous_us=us;
     previous_ms=ms;
-    ir_period_us[ir_edges%128u]=gap>18 ? UINT16_MAX : delta;
+    ir_period_us[ir_edges%128u]=gap>35 ? UINT16_MAX : delta;
     ++ir_edges;
-    if (gap>18) { receiving=false; return; }
-    if (delta>=12400 && delta<=14600) {
-        frame=0; bit_count=0; receiving=true; repeat_valid=false;
-        return;
-    }
-    if (!receiving && delta>=10400 && delta<=12000 && repeat_valid &&
-        ms-last_valid_ms<=155) {
+    if (gap>35) { receiving=false; return; }
+    if (!receiving && delta>=10000 && delta<=12200 && repeat_valid &&
+        ms-last_valid_ms<=160) {
         enqueue(last_command,true);
         last_valid_ms=ms;
         return;
     }
+    if (delta>=4200 && delta<=25000) {
+        frame=0; bit_count=0; receiving=true; repeat_valid=false;
+        return;
+    }
     if (!receiving) return;
-    if (delta>=1800 && delta<=2700) frame|=1UL<<bit_count;
-    else if (delta<800 || delta>1500) { receiving=false; return; }
+    if (delta>=2050 && delta<=3300) frame|=1UL<<bit_count;
+    else if (delta<800 || delta>=2050) { receiving=false; return; }
     if (++bit_count==32) {
         receiving=false;
         uint8_t command=(uint8_t)(frame>>16);
