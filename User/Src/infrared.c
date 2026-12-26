@@ -2,12 +2,18 @@
 #include "clock_ui.h"
 #include "tim.h"
 
+#define IR_DEBOUNCE_MS 250u
+#define IR_HOLD_MS 500u
+#define IR_REPEAT_INTERVAL_MS 100u
+#define IR_RELEASE_MS 160u
+
 /* PE5 falling edges delimit the leader and individual NEC bit periods.
  * TIM2 is a shared free-running 1 MHz counter, never reset here. */
 static uint16_t previous_us;
 static uint32_t previous_ms, frame, last_valid_ms;
+static uint32_t press_ms, last_repeat_ms;
 static uint8_t bit_count, last_command;
-static bool receiving, repeat_valid;
+static bool receiving, repeat_valid, have_command;
 
 /* Last full frames in chronological order (low byte first), for SWD key mapping. */
 static volatile uint32_t ir_history[32], ir_frames;
@@ -40,9 +46,13 @@ void HAL_GPIO_EXTI_Callback(uint16_t pin)
     ++ir_edges;
     if (gap>35) { receiving=false; return; }
     if (!receiving && delta>=10000 && delta<=12200 && repeat_valid &&
-        ms-last_valid_ms<=160) {
-        enqueue(last_command,true);
+        ms-last_valid_ms<=IR_RELEASE_MS) {
+        /* Early repeat frames keep the hold alive without adjusting the UI. */
         last_valid_ms=ms;
+        if (ms-press_ms>=IR_HOLD_MS && ms-last_repeat_ms>=IR_REPEAT_INTERVAL_MS) {
+            last_repeat_ms=ms;
+            enqueue(last_command,true);
+        }
         return;
     }
     if (delta>=4200 && delta<=25000) {
@@ -58,8 +68,15 @@ void HAL_GPIO_EXTI_Callback(uint16_t pin)
         if ((uint8_t)(command^(frame>>24))!=0xffu) return;
         ir_history[ir_frames%32]=frame;
         ++ir_frames;
+        /* Use reception time so a busy foreground cannot merge separate taps.
+         * Even a duplicate refreshes the window for subsequent NEC repeats. */
+        bool duplicate=have_command && command==last_command &&
+                       ms-last_valid_ms<IR_DEBOUNCE_MS;
+        /* A fresh full frame starts a new hold even if its tap is debounced. */
+        press_ms=last_repeat_ms=ms;
         last_valid_ms=ms; last_command=command; repeat_valid=true;
-        enqueue(command,false);
+        have_command=true;
+        if (!duplicate) enqueue(command,false);
     }
 }
 
