@@ -1,5 +1,6 @@
 #include "clock_ui.h"
 #include "lcd.h"
+#include "touch.h"
 #include "main.h"
 #include "clock_glyphs.inc"
 
@@ -191,18 +192,25 @@ static void climate(void)
     text(96,172,u"°C",MUTED,PAPER); text(247,172,u"%",MUTED,PAPER);
 }
 
+enum { FOOT_Y=200, BUTTON_W=80 };
 static void footer(void)
 {
-    LCD_FillRect(0,205,320,35,INK);
+    LCD_FillRect(0,FOOT_Y,320,40,INK);
     if (sound==RING) {
-        text(14,214,u"闹钟响铃，按任意键停止",WHITE,INK);
+        text(88,211,u"闹钟响铃，点按停止",WHITE,INK);
     } else if (page==HOME) {
-        text(12,214,u"模式：校时",WHITE,INK);
-        text(151,214,key_muted?u"- 按键音：关":u"- 按键音：开",WHITE,INK);
+        LCD_FillRect(0,FOOT_Y,100,40,TEAL);
+        LCD_FillRect(199,FOOT_Y,1,40,LINE);
+        text(34,211,u"校时",WHITE,TEAL);
+        text(134,211,u"闹钟",WHITE,INK);
+        text(228,211,key_muted?u"按键音关":u"按键音开",WHITE,INK);
     } else {
-        text(8,214,page==SET_TIME?u"保存继续":u"保存返回",WHITE,INK);
-        text(92,214,u"下一项",WHITE,INK);
-        text(179,214,u"+ 增",WHITE,INK); text(257,214,u"- 减",WHITE,INK);
+        LCD_FillRect(0,FOOT_Y,BUTTON_W,40,TEAL);
+        for (unsigned i=2;i<4;i++) LCD_FillRect(i*BUTTON_W,FOOT_Y,1,40,LINE);
+        text(8,211,page==SET_TIME?u"保存继续":u"保存返回",WHITE,TEAL);
+        text(96,211,u"下一项",WHITE,INK);
+        text(182,211,u"+ 增",WHITE,INK);
+        text(262,211,u"- 减",WHITE,INK);
     }
 }
 
@@ -276,7 +284,21 @@ static unsigned step(unsigned value,unsigned min,unsigned max,bool up)
     return value<=min?max:value-1;
 }
 
-static bool screen_off;
+static bool screen_off, aligning, repeat_touch;
+static unsigned target;
+
+static void show_target(bool retry)
+{
+    TouchPoint t=touch_targets[target];
+    LCD_Clear(PAPER);
+    text(retry?96:117,92,retry?u"校准失败，请再按":u"请按 + 校准",INK,PAPER);
+    number(145,122,target+1,1,TEAL,PAPER);
+    text(155,122,u"/4",TEAL,PAPER);
+    LCD_FillRect(t.x-12,t.y-1,25,3,TEAL);
+    LCD_FillRect(t.x-1,t.y-12,3,25,TEAL);
+    last_input=HAL_GetTick();
+}
+
 static unsigned input_digits, input_value;
 
 bool ClockUI_CanAdjust(void)
@@ -315,7 +337,13 @@ static void enter_digit(unsigned digit)
 
 void ClockUI_Key(ClockKey key)
 {
+    repeat_touch=false;
     last_input=HAL_GetTick();
+    if (aligning) {
+        aligning=false;
+        render();
+        return;
+    }
     if (sound==RING) {
         input_digits=0;
         start_sound(QUIET);
@@ -384,12 +412,96 @@ void ClockUI_Key(ClockKey key)
     render();
 }
 
+static void poll_touch(uint32_t now)
+{
+    static TouchPoint samples[4];
+    static bool awaiting_position;
+    static ClockKey held;
+    static uint32_t repeat_at;
+    TouchPoint raw,p;
+    TouchEvent event=Touch_Poll(&raw);
+    if (event==TOUCH_NONE) return;
+    if (event==TOUCH_HOLD && !awaiting_position) {
+        if (!repeat_touch) return;
+        if (!ClockUI_CanAdjust() || !Touch_Map(raw,&p) || p.y<FOOT_Y ||
+            p.x/BUTTON_W!=(int)held) {
+            repeat_touch=false;
+        } else if ((int32_t)(now-repeat_at)>=0) {
+            ClockUI_Key(held);
+            repeat_touch=true;
+            repeat_at=now+120;
+        }
+        return;
+    }
+    awaiting_position=false;
+    repeat_touch=false;
+    if (sound==RING || screen_off) {
+        ClockUI_Key(CLOCK_POWER); /* Acknowledge a ring before waking. */
+        return;
+    }
+    if (aligning) {
+        samples[target++]=raw;
+        if (target<4) show_target(false);
+        else if (Touch_Calibrate(samples)) { aligning=false; render(); }
+        else { target=0; show_target(true); }
+        return;
+    }
+    if (!Touch_Map(raw,&p)) {
+        if (Touch_IsCalibrated()) {
+            /* Retry a noisy first coordinate without requiring a new tap. */
+            awaiting_position=true;
+        } else if (page==HOME) {
+            aligning=true;
+            target=0;
+            show_target(false);
+        }
+        return;
+    }
+    if (page==HOME) {
+        if (p.y>=FOOT_Y && p.x>=200) ClockUI_Key(CLOCK_MUTE);
+        else if (p.y>=FOOT_Y ? p.x>=100 : (p.y<41 && p.x>=200)) {
+            page=SET_ALARM;
+            edit_alarm=alarm;
+            field=0;
+            input_digits=0;
+            last_input=now;
+            if (!key_muted && sound==QUIET) start_sound(CLICK);
+            render();
+        } else if (p.y>=FOOT_Y || p.y<156) ClockUI_Key(CLOCK_MODE);
+        return;
+    }
+    if (p.y>=FOOT_Y) {
+        held=(ClockKey)(p.x/BUTTON_W);
+        ClockUI_Key(held);
+        repeat_touch=(held==CLOCK_PLUS || held==CLOCK_MINUS) &&
+                     (page==SET_TIME || field==1 || field==2);
+        repeat_at=now+500;
+        return;
+    }
+    if (p.y<41) return;
+    if (p.y<156) {
+        if (p.x>=250) return;
+        field=(page==SET_TIME?0u:1u)+(p.x>=129);
+    } else if (page==SET_TIME) {
+        field=p.x<112?2:p.x<204?3:4;
+    } else {
+        field=p.x<160?0:3;
+        bool enabled=field==0?edit_alarm.enabled:edit_alarm.chime;
+        ClockUI_Key(enabled?CLOCK_MINUS:CLOCK_PLUS);
+        return;
+    }
+    last_input=now;
+    input_digits=0;
+    if (!key_muted && sound==QUIET) start_sound(CLICK);
+    render();
+}
+
 void ClockUI_Environment(bool valid,int8_t celsius,uint8_t rh)
 {
     valid=valid && rh<=100;
     if (env_valid==valid && (!valid || (temperature==celsius && humidity==rh))) return;
     env_valid=valid; temperature=celsius; humidity=rh;
-    if (page==HOME) climate();
+    if (!aligning && page==HOME) climate();
 }
 
 void ClockUI_Init(void)
@@ -401,7 +513,10 @@ void ClockUI_Init(void)
     alarm=(Alarm){7,0,false,false};
     if ((saved&0x8000) && ((saved>>6)&31)<24 && (saved&63)<60)
         alarm=(Alarm){(saved>>6)&31,saved&63,(saved>>11)&1,(saved>>12)&1};
-    render();
+    Touch_Init();
+    aligning=!Touch_IsCalibrated() || HAL_GPIO_ReadPin(GPIOC,KEY1_MODE_Pin)==GPIO_PIN_RESET;
+    if (aligning) show_target(false);
+    else render();
 }
 
 void ClockUI_Poll(void)
@@ -422,9 +537,19 @@ void ClockUI_Poll(void)
             start_sound(CHIME);
         }
     }
-    if (was_ringing!=(sound==RING)) footer();
+    if (aligning && (sound==RING || now-last_input>=20000u)) {
+        aligning=false;
+        render();
+    }
+    if (was_ringing!=(sound==RING)) { repeat_touch=false; footer(); }
+    poll_touch(now);
+    static bool wait_mode_release=true;
     for (unsigned i=0;i<4;++i) {
         bool down=HAL_GPIO_ReadPin(GPIOC,pins[i])==GPIO_PIN_RESET;
+        if (i==0 && wait_mode_release) {
+            if (down) continue;
+            wait_mode_release=false;
+        }
         if (down!=keys[i].raw) { keys[i].raw=down; keys[i].changed=now; }
         if (now-keys[i].changed>=20 && keys[i].held!=down) {
             keys[i].held=down;
@@ -437,6 +562,7 @@ void ClockUI_Poll(void)
             ClockUI_Key((ClockKey)i); keys[i].repeat=now+120;
         }
     }
+    if (aligning) return;
     if (page!=HOME && now-last_input>=10000u && (int32_t)(now-last_input)>=0) {
         page=HOME; render();
     } else if (page==HOME && shown_counter!=counter()) render_home(false);
